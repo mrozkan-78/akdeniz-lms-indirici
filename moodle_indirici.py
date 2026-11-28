@@ -34,6 +34,7 @@ Kullanım
 from __future__ import annotations
 
 import argparse
+import json
 import ctypes
 import logging
 import os
@@ -105,6 +106,10 @@ DB_PATH = SCRIPT_DIR / "indirilenler.db"
 LOG_PATH = SCRIPT_DIR / "moodle_indirici.log"
 BROWSER_PROFILE_DIR = SCRIPT_DIR / "tarayici_profili"   # Microsoft oturum çerezleri
 SECRETS_PATH = SCRIPT_DIR / "gizli_ayarlar.json"          # giriş + Telegram bilgileri
+COOKIES_PATH = SCRIPT_DIR / "moodle_oturum.json"          # kayıtlı Moodle oturum çerezleri
+LAST_LOGIN_PATH = SCRIPT_DIR / "son_giris.txt"            # son giriş zamanı (sıklık sınırı için)
+MIN_LOGIN_INTERVAL_SECONDS = 30 * 60   # GÜVENLİK SINIRI: 30 dk'da birden sık giriş yapılmaz
+                                       # (her giriş "hesabınıza giriş yapıldı" bildirimi demek)
 TELEGRAM_MAX_BYTES = 50 * 1024 * 1024                     # Telegram bot dosya sınırı
 TELEGRAM_POLL_SECONDS = 60          # bekleme sırasında Telegram kuyruğu kaç sn'de bir kontrol edilsin
 
@@ -397,6 +402,10 @@ class LoginError(Exception):
     pass
 
 
+class LoginThrottled(LoginError):
+    """Güvenlik sınırı yüzünden giriş ertelendi (hata değil; Telegram uyarısı gönderilmez)."""
+
+
 class RetryableHTTPError(Exception):
     """403 / 404 / 5xx gibi yeniden denenebilecek HTTP hataları."""
 
@@ -408,6 +417,43 @@ class MoodleClient:
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT,
                                      "Accept-Language": "tr-TR,tr;q=0.9"})
+
+    # ---------------- oturum kalıcılığı ----------------
+    def save_cookies(self) -> None:
+        """Moodle oturum çerezlerini diske yazar (yeniden başlatmada tekrar giriş olmasın)."""
+        try:
+            data = [{"name": c.name, "value": c.value, "domain": c.domain, "path": c.path}
+                    for c in self.session.cookies]
+            COOKIES_PATH.write_text(json.dumps(data), encoding="utf-8")
+        except OSError as exc:
+            log.info("UYARI: Oturum çerezleri kaydedilemedi (%s).", exc)
+
+    def load_cookies(self) -> None:
+        """Daha önce kaydedilmiş oturum çerezlerini yükler (varsa)."""
+        try:
+            data = json.loads(COOKIES_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        for c in data:
+            self.session.cookies.set(c["name"], c["value"],
+                                     domain=c.get("domain"), path=c.get("path", "/"))
+
+    def is_logged_in(self) -> bool:
+        """Mevcut çerezlerle Moodle oturumu hâlâ açık mı?"""
+        if not len(self.session.cookies):
+            return False
+        r = self.session.get(f"{BASE_URL}/my/", timeout=REQUEST_TIMEOUT)
+        return not self._is_login_page(r)
+
+    def ensure_login(self) -> None:
+        """Sadece oturum düşmüşse giriş yapar.
+
+        Her girişte Moodle 'yeni cihazdan oturum açıldı' e-postası gönderdiği için
+        oturum açıkken tekrar giriş YAPILMAZ.
+        """
+        if self.is_logged_in():
+            return
+        self.login()
 
     # ---------------- giriş ----------------
     def login(self) -> None:
@@ -423,6 +469,22 @@ class MoodleClient:
         girişlerde Microsoft çoğu zaman şifre bile sormadan oturumu açar.
         """
         from playwright.sync_api import sync_playwright
+
+        # Güvenlik sınırı: bir hata yüzünden art arda giriş yapılmasın.
+        # Son giriş zamanı dosyada tutulur; betik çöküp yeniden başlasa bile sınır geçerli.
+        try:
+            last = float(LAST_LOGIN_PATH.read_text().strip())
+        except (OSError, ValueError):
+            last = 0.0
+        wait_left = MIN_LOGIN_INTERVAL_SECONDS - (time.time() - last)
+        if wait_left > 0:
+            raise LoginThrottled(f"Son girişten bu yana 30 dakika geçmedi; "
+                             f"{int(wait_left // 60) + 1} dk sonra tekrar denenecek "
+                             f"(art arda giriş bildirimini önlemek için).")
+        try:
+            LAST_LOGIN_PATH.write_text(str(time.time()))
+        except OSError:
+            pass
 
         with sync_playwright() as p:
             ctx = self._launch_browser(p)
@@ -446,6 +508,7 @@ class MoodleClient:
         r = self.session.get(f"{BASE_URL}/my/", timeout=REQUEST_TIMEOUT)
         if self._is_login_page(r):
             raise LoginError("Microsoft girişi tamamlandı ama Moodle oturumu açılamadı.")
+        self.save_cookies()
         log.info("BİLGİ: Moodle'a giriş yapıldı.")
 
     @staticmethod
@@ -536,8 +599,11 @@ class MoodleClient:
     @staticmethod
     def _is_login_page(resp: requests.Response) -> bool:
         """Yanıt giriş sayfasına yönlendirildiyse True (oturum düşmüş demektir)."""
-        if "/login/index.php" in resp.url:
+        if "/login/index.php" in resp.url or "login.microsoftonline.com" in resp.url:
             return True
+        # Sadece HTML yanıtlarda içeriğe bak (PDF gibi dosyaları belleğe okumamak için)
+        if "text/html" not in resp.headers.get("Content-Type", ""):
+            return False
         return 'name="logintoken"' in resp.text and 'id="password"' in resp.text
 
     # ---------------- sayfa çekme ----------------
@@ -687,6 +753,7 @@ def _try_download_once(client: MoodleClient, item: dict, target_dir: Path) -> tu
 
     if client._is_login_page(resp):          # oturum düşmüşse yeniden giriş
         resp.close()
+        log.info("BİLGİ: Oturum süresi dolmuş, yeniden giriş yapılıyor.")
         client.login()
         polite_sleep()
         resp = client.session.get(url, stream=True, timeout=REQUEST_TIMEOUT)
@@ -813,6 +880,7 @@ def main() -> None:
     root.mkdir(parents=True, exist_ok=True)
     db = DownloadDB(DB_PATH)
     client = MoodleClient(username, password)
+    client.load_cookies()      # önceki oturum hâlâ geçerliyse yeniden giriş yapılmaz
     telegram = TelegramNotifier(secrets)
     log.info("BİLGİ: Moodle indirici başlatıldı. Klasör: %s | Telegram: %s", root,
              "açık" if telegram.enabled else "kapalı (token yok)")
@@ -825,8 +893,11 @@ def main() -> None:
 
     while True:
         try:
-            client.login()
+            client.ensure_login()   # oturum açıksa tekrar giriş YAPMA (e-posta yağmurunu önler)
             run_cycle(client, db, root)
+            client.save_cookies()   # güncel oturum çerezlerini sakla (yeniden başlatmada lazım)
+        except LoginThrottled as exc:
+            log.info("BİLGİ: %s", exc)
         except LoginError as exc:
             log.info("HATA: %s", exc)
             # Giriş sorunu (şifre değişti, MFA istendi vb.) telefona da bildirilsin

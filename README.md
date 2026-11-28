@@ -7,6 +7,7 @@ Akdeniz Üniversitesi LMS'ine (Moodle 4.5) eklenen ders dosyalarını otomatik o
 ## Özellikler
 
 - **Microsoft SSO girişi:** Playwright ile üniversitenin Microsoft oturum açma akışını otomatik tamamlar, oturumu kalıcı tarayıcı profilinde saklar.
+- **Gereksiz giriş yok:** Moodle oturum çerezleri saklanır; yeniden giriş yalnızca oturum düştüğünde yapılır ve güvenlik sınırı gereği en fazla 30 dakikada bir denenir (her girişte gelen "hesabınıza giriş yapıldı" bildirimlerini önler).
 - **Kapsamlı dosya tespiti:** Dosya etkinlikleri, klasörler, ödev ekleri ve açıklamalara gömülü bağlantılar (`pluginfile.php`).
 - **Tekrarsız indirme:** İndirilen her dosya SQLite veritabanına kaydedilir.
 - **Telegram botu:** Yeni dosyalar telefona gönderilir; `chat_id` bota ilk mesajda otomatik bağlanır. Giriş hataları da bildirilir.
