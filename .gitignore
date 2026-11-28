@@ -29,3 +29,6 @@ moodle_oturum.json
 
 # Yerel yedek kopyalar
 *_yedek.py
+
+# Son giris zamani (yerel durum)
+son_giris.txt

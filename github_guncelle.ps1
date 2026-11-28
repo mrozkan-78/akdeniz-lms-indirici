@@ -14,6 +14,7 @@ if ($geride -ne "0") { Write-Host "DURDURULDU: GitHub'da bilgisayarda olmayan $g
 
 Write-Host "==> 2/4 Degisiklikler hazirlaniyor"
 & git add -A
+& git reset -q -- commit_mesaji.txt 2>$null
 & git diff --cached --name-only | ForEach-Object { Write-Host "      $_" }
 
 Write-Host "==> 3/4 Guvenlik kontrolu"
@@ -43,6 +44,9 @@ giris ve "hesabiniza giris yapildi" bildirimi). Artik:
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01EPgBM5VUbGbzzUJZmcguRM
 "@
+# commit_mesaji.txt varsa onun icerigi kullanilir (kullanildiktan sonra silinir)
+$ozelMesaj = Join-Path $Here "commit_mesaji.txt"
+if (Test-Path $ozelMesaj) { $msg = Get-Content $ozelMesaj -Raw -Encoding UTF8; Remove-Item $ozelMesaj -Force; & git reset -q -- commit_mesaji.txt 2>$null }
 Write-Host "==> 4/4 Commit ve gonderim"
 # Mesaj dosyadan verilir (tirnak/satir sonu PowerShell'de komutu bozmasin)
 $msgFile = Join-Path $env:TEMP "moodle_commit_msg.txt"
